@@ -264,6 +264,7 @@ async function openCam(id) {
 async function start() {
   const p = envProblem();
   if (p) { showMsg('⚠ ' + p, true); log('無法啟動：開啟方式不支援鏡頭'); return; }
+  await ensureDir();
   try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
   showMsg('正在開啟鏡頭…<br>如果網址列附近跳出「要允許使用相機嗎？」，請按<b>允許</b>。');
   try {
@@ -389,12 +390,30 @@ function startClip(d) {
 }
 
 /* ---------- 存檔 ---------- */
+function idb() { return new Promise((res, rej) => { const r = indexedDB.open('camwatch', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
+async function kvSet(k, v) { try { const db = await idb(); await new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); }); } catch (e) {} }
+async function kvGet(k) { try { const db = await idb(); return await new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); } catch (e) { return null; } }
+let savedDir = null;
+async function restoreDir() { savedDir = await kvGet('dir'); if (savedDir && !dirHandle) $('dirName').textContent = '上次的存檔資料夾：' + savedDir.name + '（按「開始監控」時會確認權限）'; }
+async function ensureDir() {
+  if (dirHandle) return;
+  if (savedDir && savedDir.requestPermission) {
+    try {
+      let p = await savedDir.queryPermission({ mode: 'readwrite' });
+      if (p !== 'granted') p = await savedDir.requestPermission({ mode: 'readwrite' });
+      if (p === 'granted') { dirHandle = savedDir; $('dirName').textContent = '✔ 自動存到資料夾：' + dirHandle.name; log('存檔資料夾：' + dirHandle.name); return; }
+    } catch (e) {}
+  }
+  if (!$('autoDl').checked && window.showDirectoryPicker) await pickDir();
+  if (!dirHandle && !$('autoDl').checked) { log('⚠ 沒有選存檔資料夾，照片和影片只會留在畫面上，關掉網頁就沒了'); $('dirName').textContent = '⚠ 沒有選存檔資料夾：照片和影片只會留在下方畫面，關掉網頁就沒了。'; }
+}
 async function pickDir() {
   if (!window.showDirectoryPicker) { log('這個瀏覽器不支援直接存到資料夾，請用 Chrome 或 Edge，或勾選「自動下載」。'); $('dirName').textContent = '⚠ 這個瀏覽器不支援選資料夾，請用 Chrome 或 Edge，或勾選下面的「自動下載」。'; return; }
   try {
     dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
     $('dirName').textContent = '✔ 自動存到資料夾：' + dirHandle.name;
     log('存檔資料夾：' + dirHandle.name);
+    kvSet('dir', dirHandle);
   } catch (e) { if (e.name !== 'AbortError') log('選資料夾失敗：' + e.message); }
 }
 function download(url, name) { const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); }
@@ -402,7 +421,7 @@ async function addItem(it) {
   it.url = URL.createObjectURL(it.blob);
   if (dirHandle) {
     try { const fh = await dirHandle.getFileHandle(it.name, { create: true }); const w = await fh.createWritable(); await w.write(it.blob); await w.close(); it.saved = true; }
-    catch (e) { log('寫入資料夾失敗：' + e.message); }
+    catch (e) { log('寫入資料夾失敗（' + e.message + '），改用下載'); download(it.url, it.name); it.saved = true; }
   } else if ($('autoDl').checked) { download(it.url, it.name); it.saved = true; }
   items.unshift(it);
   while (items.length > MAX_ITEMS) { const old = items.pop(); URL.revokeObjectURL(old.url); }
@@ -544,7 +563,7 @@ function initCamera() {
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && running) requestWake(); });
   window.addEventListener('beforeunload', e => { if (running || items.some(i => !i.saved)) { e.preventDefault(); e.returnValue = ''; } });
   if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) listCams();
-  loadSettings(); renderGallery(); renderLink();
+  loadSettings(); renderGallery(); renderLink(); restoreDir();
   const p = envProblem(); if (p) showMsg('⚠ ' + p, true);
 }
 
