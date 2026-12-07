@@ -126,6 +126,8 @@ pre.log{max-height:150px;overflow:auto;font:12px Consolas,monospace;color:var(--
       <label class="check"><input type="checkbox" id="doClip"> 錄一段影片</label>
       <div class="lbl">影片長度 <span id="clipLenV"></span></div>
       <input type="range" id="clipLen" min="5" max="60" step="5" value="10">
+      <label class="check"><input type="checkbox" id="doAudio"> 錄影時一起錄音（需允許麥克風）</label>
+      <div class="small">錄音設定要按「停止」再「開始監控」才會生效。</div>
       <label class="check"><input type="checkbox" id="doBeep"> 發出提示音</label>
       <div class="small">有手機在看時，手機也會收到「偵測到動態」通知並震動（Android）。</div>
     </div>
@@ -208,7 +210,7 @@ const snap = document.createElement('canvas'); const snapCtx = snap.getContext('
 function log(msg) { $('log').textContent = `[${stamp().slice(11)}] ${msg}\n` + $('log').textContent.slice(0, 6000); }
 
 /* ---------- 設定 ---------- */
-const KEYS = ['sens','area','cool','clipLen','doSnap','doClip','doBeep','autoDl','allowRemote'];
+const KEYS = ['sens','area','cool','clipLen','doSnap','doClip','doAudio','doBeep','autoDl','allowRemote'];
 function loadSettings() {
   try {
     const s = JSON.parse(lsGet('camwatch') || '{}');
@@ -250,8 +252,13 @@ async function listCams() {
 }
 async function openCam(id) {
   const base = { width: { ideal: 1280 }, height: { ideal: 720 } };
-  if (id) { try { return await navigator.mediaDevices.getUserMedia({ video: { ...base, deviceId: { exact: id } }, audio: false }); } catch (e) { if (e.name !== 'OverconstrainedError' && e.name !== 'NotFoundError') throw e; } }
-  return await navigator.mediaDevices.getUserMedia({ video: base, audio: false });
+  const get = async a => {
+    if (id) { try { return await navigator.mediaDevices.getUserMedia({ video: { ...base, deviceId: { exact: id } }, audio: a }); } catch (e) { if (e.name !== 'OverconstrainedError' && e.name !== 'NotFoundError') throw e; } }
+    return await navigator.mediaDevices.getUserMedia({ video: base, audio: a });
+  };
+  if (!$('doAudio').checked) return get(false);
+  try { const s = await get({ echoCancellation: true, noiseSuppression: true }); log('麥克風已開啟，錄影會包含聲音'); return s; }
+  catch (e) { log('麥克風無法使用（' + e.name + '），改為只錄影像'); return get(false); }
 }
 
 async function start() {
@@ -359,10 +366,13 @@ function startClip(d) {
     const r = recorder; r._t = setTimeout(() => r.state === 'recording' && r.stop(), left);
     return;
   }
-  const mime = ['video/mp4;codecs=avc1.42E01F', 'video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m)) || '';
+  const hasAudio = stream.getAudioTracks().length > 0;
+  const mime = (hasAudio
+    ? ['video/mp4;codecs=avc1.42E01F,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4;codecs=avc1,opus', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+    : ['video/mp4;codecs=avc1.42E01F', 'video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']).find(m => MediaRecorder.isTypeSupported(m)) || '';
   const chunks = [];
   let r;
-  try { r = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 2500000 } : undefined); }
+  try { r = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 2500000, audioBitsPerSecond: 96000 } : undefined); }
   catch (e) { log('無法錄影：' + e.message); return; }
   recorder = r; r._start = Date.now();
   r.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
@@ -516,6 +526,7 @@ function initCamera() {
   setInterval(() => { $('clock').textContent = stamp(); }, 500);
   KEYS.forEach(k => $(k).addEventListener('input', () => { updateLabels(); saveSettings(); }));
   $('allowRemote').addEventListener('change', () => { if (!running) return; if ($('allowRemote').checked) startRemote(); else stopRemote(); });
+  $('doAudio').addEventListener('change', () => { if (running) log('錄音設定要按「停止」再「開始監控」才會生效'); });
   $('startBtn').onclick = start;
   $('stopBtn').onclick = stop;
   $('manualBtn').onclick = () => takeSnapshot(new Date(), '手動');
