@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>網頁版監控鏡頭</title>
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mp4-muxer@5.2.2/build/mp4-muxer.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <style>
 :root{--bg:#0f1115;--panel:#171a21;--line:#2a2f3a;--text:#e6e8ec;--muted:#9aa3b2;--accent:#3b82f6;--red:#ef4444;--green:#22c55e;--amber:#f59e0b}
@@ -508,7 +509,103 @@ async function takeSnapshot(d, tag) {
 }
 
 /* ---------- 錄影片段 ---------- */
-function startClip(d) {
+/* 優先用 WebCodecs + mp4-muxer 產生標準 MP4（有時間長度與索引，可以快轉）；不支援時改用 MediaRecorder */
+async function pickVideoCodec(W, H) {
+  if (!window.VideoEncoder) return null;
+  for (const codec of ['avc1.640028', 'avc1.4d0028', 'avc1.42001f']) {
+    const c = { codec, width: W, height: H, bitrate: 2500000, framerate: 30, avc: { format: 'avc' } };
+    try { if ((await VideoEncoder.isConfigSupported(c)).supported) return c; } catch (e) {}
+  }
+  return null;
+}
+async function startClip(d) {
+  const len = $('clipLen').value * 1000;
+  if (recorder && recorder.state === 'recording') {
+    clearTimeout(recorder._t);
+    const left = Math.max(1000, Math.min(len, recorder._start + 120000 - Date.now()));
+    const r = recorder; r._t = setTimeout(() => r.state === 'recording' && r.stop(), left);
+    return;
+  }
+  if (recorder && (recorder.state === 'starting' || recorder.state === 'stopping')) return;
+  if (window.VideoEncoder && window.VideoFrame && window.Mp4Muxer) {
+    const rec = { state: 'starting', _start: Date.now() };
+    recorder = rec;
+    try { await startClipMp4(d, rec, len); return; }
+    catch (e) { log('改用相容錄影方式（' + (e && e.message || e) + '）'); if (recorder === rec) recorder = null; }
+  }
+  startClipLegacy(d);
+}
+async function startClipMp4(d, rec, len) {
+  const W = outCanvas.width - outCanvas.width % 2, H = outCanvas.height - outCanvas.height % 2;
+  const vcfg = await pickVideoCodec(W, H);
+  if (!vcfg) throw new Error('不支援 H.264 編碼');
+  const at = procStream.getAudioTracks()[0];
+  let reader = null, aclone = null, firstAudio = null, acfg = null;
+  if (at && window.MediaStreamTrackProcessor && window.AudioEncoder) {
+    try {
+      aclone = at.clone();
+      reader = new MediaStreamTrackProcessor({ track: aclone }).readable.getReader();
+      const first = await Promise.race([reader.read(), new Promise(r => setTimeout(() => r(null), 1500))]);
+      if (first && first.value) {
+        firstAudio = first.value;
+        for (const [codec, mux] of [['mp4a.40.2', 'aac'], ['opus', 'opus']]) {
+          const c = { codec, sampleRate: firstAudio.sampleRate, numberOfChannels: firstAudio.numberOfChannels, bitrate: 96000 };
+          try { if ((await AudioEncoder.isConfigSupported(c)).supported) { acfg = { c, mux }; break; } } catch (e) {}
+        }
+      }
+    } catch (e) {}
+    if (!acfg) { if (firstAudio) firstAudio.close(); try { reader && reader.cancel(); } catch (e) {} try { aclone && aclone.stop(); } catch (e) {} reader = null; aclone = null; if (at) log('這次錄影沒辦法錄到聲音'); }
+  }
+  const target = new Mp4Muxer.ArrayBufferTarget();
+  const muxer = new Mp4Muxer.Muxer({
+    target, fastStart: 'in-memory', firstTimestampBehavior: 'offset',
+    video: { codec: 'avc', width: W, height: H, frameRate: 30 },
+    audio: acfg ? { codec: acfg.mux, numberOfChannels: acfg.c.numberOfChannels, sampleRate: acfg.c.sampleRate } : undefined
+  });
+  let err = null;
+  const venc = new VideoEncoder({ output: (chunk, meta) => { try { muxer.addVideoChunk(chunk, meta); } catch (e) { err = e; } }, error: e => { err = e; } });
+  venc.configure(vcfg);
+  let aenc = null, aRunning = false;
+  if (acfg) {
+    aenc = new AudioEncoder({ output: (chunk, meta) => { try { muxer.addAudioChunk(chunk, meta); } catch (e) { err = e; } }, error: e => { err = e; } });
+    aenc.configure(acfg.c);
+    aRunning = true;
+    aenc.encode(firstAudio); firstAudio.close();
+    (async () => {
+      while (aRunning) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (aRunning && aenc.state === 'configured') aenc.encode(value);
+        value.close();
+      }
+    })().catch(() => {});
+  }
+  const t0 = performance.now(); let n = 0;
+  const vt = setInterval(() => {
+    if (venc.state !== 'configured' || venc.encodeQueueSize > 4) return;
+    try {
+      const f = new VideoFrame(outCanvas, { timestamp: Math.round((performance.now() - t0) * 1000), visibleRect: { x: 0, y: 0, width: W, height: H } });
+      venc.encode(f, { keyFrame: n++ % 60 === 0 }); f.close();
+    } catch (e) { err = e; }
+  }, 1000 / 30);
+  rec.state = 'recording'; rec._start = Date.now();
+  rec.stop = async () => {
+    if (rec.state !== 'recording') return;
+    rec.state = 'stopping'; clearTimeout(rec._t); clearInterval(vt); aRunning = false;
+    try { reader && await reader.cancel(); } catch (e) {}
+    try { aclone && aclone.stop(); } catch (e) {}
+    try { await venc.flush(); if (aenc) await aenc.flush(); muxer.finalize(); } catch (e) { err = err || e; }
+    try { venc.close(); if (aenc) aenc.close(); } catch (e) {}
+    rec.state = 'inactive'; $('recTag').style.display = 'none';
+    if (recorder === rec) recorder = null;
+    if (err || !target.buffer || !n) { log('錄影失敗：' + ((err && err.message) || '沒有畫面資料')); return; }
+    addItem({ type: 'video', blob: new Blob([target.buffer], { type: 'video/mp4' }), name: `監控_${fileStamp(d)}.mp4`, time: stamp(d) });
+    log(`影片完成（${Math.round((Date.now() - rec._start) / 1000)} 秒${acfg ? '，含聲音' : ''}）`);
+  };
+  $('recTag').style.display = 'block';
+  rec._t = setTimeout(() => rec.stop(), len);
+}
+function startClipLegacy(d) {
   if (!window.MediaRecorder) { log('這個瀏覽器不支援錄影'); return; }
   const len = $('clipLen').value * 1000;
   if (recorder && recorder.state === 'recording') {
