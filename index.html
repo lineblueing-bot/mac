@@ -24,6 +24,16 @@ main{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:16px;padding:16p
 video{width:100%;height:100%;object-fit:contain;display:block}
 .overlay{position:absolute;left:10px;top:10px;font:600 14px Consolas,monospace;background:rgba(0,0,0,.55);padding:4px 8px;border-radius:6px}
 .rec{position:absolute;right:10px;top:10px;background:var(--red);color:#fff;font-size:13px;padding:4px 8px;border-radius:6px;display:none}
+#video{position:absolute;inset:0;opacity:0;pointer-events:none}
+#outCanvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block}
+#ovl{position:absolute;inset:0;touch-action:none}
+#ovl.pan{cursor:grab}
+#ovl.draw{cursor:crosshair}
+.rbox{position:absolute;border:2px dashed var(--amber);pointer-events:none}
+#regionBox{box-shadow:0 0 0 9999px rgba(0,0,0,.35);display:none}
+#regionBox span{position:absolute;left:4px;top:4px;font-size:12px;background:var(--amber);color:#000;padding:1px 6px;border-radius:4px}
+#dragBox{display:none}
+.overlay,.rec{pointer-events:none;z-index:2}
 .placeholder{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:15px;text-align:center;padding:20px;white-space:pre-line;line-height:1.8}
 .meter{height:8px;background:var(--line);border-radius:4px;margin-top:10px;position:relative}
 .meter>#meterBar{height:100%;width:0;background:var(--green);border-radius:4px;transition:width .15s}
@@ -75,6 +85,8 @@ pre.log{max-height:150px;overflow:auto;font:12px Consolas,monospace;color:var(--
   <section>
     <div class="stage" id="stage">
       <video id="video" muted playsinline></video>
+      <canvas id="outCanvas"></canvas>
+      <div id="ovl"><div class="rbox" id="regionBox"><span>偵測區域</span></div><div class="rbox" id="dragBox"></div></div>
       <div class="overlay" id="clock"></div>
       <div class="rec" id="recTag">● 錄影中</div>
       <div class="placeholder" id="ph">按右邊「開始監控」，並允許瀏覽器使用相機</div>
@@ -107,6 +119,19 @@ pre.log{max-height:150px;overflow:auto;font:12px Consolas,monospace;color:var(--
       <div class="small">目前觀看中：<b id="viewerCount" style="color:var(--text)">0</b> 支手機</div>
       <button id="resetLinkBtn" style="margin-top:8px">重設連結（舊連結會失效）</button>
       <div class="small warn">這個連結就像鑰匙，拿到的人都能看到畫面，請只傳給信任的人。</div>
+    </div>
+
+    <div class="panel">
+      <h2>縮放與偵測區域</h2>
+      <div class="lbl">縮放 <span id="zoomV">1.0x</span></div>
+      <input type="range" id="zoom" min="1" max="4" step="0.1" value="1">
+      <div class="row" style="margin-top:8px">
+        <button id="regionBtn">框選偵測區域</button>
+        <button id="regionClear">清除區域</button>
+        <button id="zoomReset">重設縮放</button>
+      </div>
+      <div class="small" id="regionMsg">目前偵測整個畫面。</div>
+      <div class="small">在畫面上用滑鼠滾輪可縮放，放大後可直接拖曳移動畫面。按「框選偵測區域」後，在畫面上拖曳框出要偵測的範圍，框外有動靜不會觸發。區域以目前看到的畫面為準。</div>
     </div>
 
     <div class="panel">
@@ -271,6 +296,7 @@ async function start() {
     stream = await openCam(camSel.value);
     video.srcObject = stream;
     await video.play();
+    startRender();
     $('ph').style.display = 'none';
     await listCams();
     const track = stream.getVideoTracks()[0];
@@ -300,6 +326,7 @@ function stop() {
   running = false; clearInterval(timer);
   stopRemote();
   if (recorder && recorder.state === 'recording') recorder.stop();
+  stopRender();
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
   video.srcObject = null; showMsg('已停止。按「開始監控」重新開始。');
   setStatus('', '已停止');
@@ -309,19 +336,95 @@ function stop() {
   log('停止監控');
 }
 
+/* ---------- 縮放與偵測區域 ---------- */
+const outCanvas = $('outCanvas'), octx = outCanvas.getContext('2d');
+let procStream = null, renderTimer = null;
+let view = { zoom: 1, cx: 0.5, cy: 0.5 }, region = null, drawMode = false;
+try { const v = JSON.parse(lsGet('camwatch_view') || 'null'); if (v && v.zoom) view = v; } catch (e) {}
+try { region = JSON.parse(lsGet('camwatch_region') || 'null'); } catch (e) {}
+function saveView() { lsSet('camwatch_view', JSON.stringify(view)); }
+function cropRect() {
+  const W = video.videoWidth, H = video.videoHeight, cw = W / view.zoom, ch = H / view.zoom;
+  const sx = Math.max(0, Math.min(W - cw, view.cx * W - cw / 2)), sy = Math.max(0, Math.min(H - ch, view.cy * H - ch / 2));
+  view.cx = (sx + cw / 2) / W; view.cy = (sy + ch / 2) / H;
+  return { sx, sy, cw, ch, W, H };
+}
+function renderFrame() {
+  if (!video.videoWidth) return;
+  const r = cropRect();
+  if (outCanvas.width !== r.W || outCanvas.height !== r.H) { outCanvas.width = r.W; outCanvas.height = r.H; $('stage').style.aspectRatio = r.W + '/' + r.H; }
+  octx.drawImage(video, r.sx, r.sy, r.cw, r.ch, 0, 0, r.W, r.H);
+}
+function startRender() {
+  renderFrame(); clearInterval(renderTimer); renderTimer = setInterval(renderFrame, 1000 / 30);
+  procStream = outCanvas.captureStream(30);
+  stream.getAudioTracks().forEach(t => procStream.addTrack(t));
+}
+function stopRender() { clearInterval(renderTimer); renderTimer = null; if (procStream) { procStream.getVideoTracks().forEach(t => t.stop()); procStream = null; } octx.clearRect(0, 0, outCanvas.width, outCanvas.height); }
+function viewChanged() { prev = null; armedAt = Math.max(armedAt, Date.now() + 1500); $('zoom').value = view.zoom; $('zoomV').textContent = view.zoom.toFixed(1) + 'x'; $('ovl').className = drawMode ? 'draw' : (view.zoom > 1 ? 'pan' : ''); saveView(); }
+function setZoom(z, px = 0.5, py = 0.5) {
+  z = Math.max(1, Math.min(4, z));
+  const wx = view.cx + (px - 0.5) / view.zoom, wy = view.cy + (py - 0.5) / view.zoom;
+  view.zoom = z; view.cx = wx - (px - 0.5) / z; view.cy = wy - (py - 0.5) / z;
+  if (video.videoWidth) cropRect(); else { view.cx = Math.max(0.5 / z, Math.min(1 - 0.5 / z, view.cx)); view.cy = Math.max(0.5 / z, Math.min(1 - 0.5 / z, view.cy)); }
+  viewChanged();
+}
+function showRegion() {
+  const b = $('regionBox');
+  if (!region) { b.style.display = 'none'; $('regionMsg').textContent = '目前偵測整個畫面。'; return; }
+  Object.assign(b.style, { display: 'block', left: region.x * 100 + '%', top: region.y * 100 + '%', width: region.w * 100 + '%', height: region.h * 100 + '%' });
+  $('regionMsg').textContent = `只偵測框選範圍（約占畫面 ${Math.round(region.w * region.h * 100)}%）。`;
+}
+function ovlPos(e) { const r = $('ovl').getBoundingClientRect(); return { x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)), y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)) }; }
+function initView() {
+  const o = $('ovl'); let drag = null;
+  o.addEventListener('wheel', e => { e.preventDefault(); const p = ovlPos(e); setZoom(view.zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15), p.x, p.y); }, { passive: false });
+  o.addEventListener('pointerdown', e => {
+    const p = ovlPos(e);
+    if (drawMode) drag = { mode: 'draw', x0: p.x, y0: p.y };
+    else if (view.zoom > 1) drag = { mode: 'pan', x0: p.x, y0: p.y, cx: view.cx, cy: view.cy };
+    else return;
+    o.setPointerCapture(e.pointerId);
+  });
+  o.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const p = ovlPos(e);
+    if (drag.mode === 'pan') { view.cx = drag.cx - (p.x - drag.x0) / view.zoom; view.cy = drag.cy - (p.y - drag.y0) / view.zoom; if (video.videoWidth) cropRect(); prev = null; armedAt = Math.max(armedAt, Date.now() + 1500); }
+    else { Object.assign($('dragBox').style, { display: 'block', left: Math.min(p.x, drag.x0) * 100 + '%', top: Math.min(p.y, drag.y0) * 100 + '%', width: Math.abs(p.x - drag.x0) * 100 + '%', height: Math.abs(p.y - drag.y0) * 100 + '%' }); }
+  });
+  const end = e => {
+    if (!drag) return;
+    const p = ovlPos(e), d = drag; drag = null;
+    if (d.mode === 'pan') { viewChanged(); return; }
+    $('dragBox').style.display = 'none';
+    const w = Math.abs(p.x - d.x0), h = Math.abs(p.y - d.y0);
+    drawMode = false; $('regionBtn').textContent = '框選偵測區域';
+    if (w > 0.03 && h > 0.03) { region = { x: Math.min(p.x, d.x0), y: Math.min(p.y, d.y0), w, h }; lsSet('camwatch_region', JSON.stringify(region)); log('已設定偵測區域'); }
+    showRegion(); viewChanged();
+  };
+  o.addEventListener('pointerup', end); o.addEventListener('pointercancel', end);
+  $('zoom').addEventListener('input', () => setZoom(+$('zoom').value));
+  $('zoomReset').onclick = () => { view = { zoom: 1, cx: 0.5, cy: 0.5 }; viewChanged(); };
+  $('regionBtn').onclick = () => { drawMode = !drawMode; $('regionBtn').textContent = drawMode ? '請在畫面上拖曳框選（再按一次取消）' : '框選偵測區域'; viewChanged(); };
+  $('regionClear').onclick = () => { region = null; lsSet('camwatch_region', 'null'); showRegion(); prev = null; log('已清除偵測區域，改為偵測整個畫面'); };
+  showRegion(); viewChanged();
+}
+
 /* ---------- 移動偵測 ---------- */
 function tick() {
   if (!running || video.readyState < 2) return;
-  sctx.drawImage(video, 0, 0, 160, 120);
+  sctx.drawImage(outCanvas, 0, 0, 160, 120);
   const d = sctx.getImageData(0, 0, 160, 120).data;
   const n = 160 * 120, cur = new Uint8ClampedArray(n);
   for (let i = 0, j = 0; i < n; i++, j += 4) cur[i] = (d[j] * 77 + d[j+1] * 150 + d[j+2] * 29) >> 8;
   if (!prev) { prev = cur; return; }
   const th = Math.round(80 - $('sens').value * 0.7);
-  let changed = 0;
-  for (let i = 0; i < n; i++) if (Math.abs(cur[i] - prev[i]) > th) changed++;
+  let changed = 0, total = 0;
+  const x0 = region ? Math.floor(region.x * 160) : 0, x1 = region ? Math.ceil((region.x + region.w) * 160) : 160;
+  const y0 = region ? Math.floor(region.y * 120) : 0, y1 = region ? Math.ceil((region.y + region.h) * 120) : 120;
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const i = y * 160 + x; total++; if (Math.abs(cur[i] - prev[i]) > th) changed++; }
   prev = cur;
-  const pct = changed / n * 100;
+  const pct = total ? changed / total * 100 : 0;
   const over = pct >= +$('area').value;
   $('meterBar').style.width = Math.min(100, pct * 5) + '%';
   $('meterBar').style.background = over ? 'var(--red)' : 'var(--green)';
@@ -346,7 +449,7 @@ async function trigger(pct) {
 async function takeSnapshot(d, tag) {
   const w = video.videoWidth, h = video.videoHeight; if (!w) return;
   snap.width = w; snap.height = h;
-  snapCtx.drawImage(video, 0, 0, w, h);
+  snapCtx.drawImage(outCanvas, 0, 0, w, h);
   const fs = Math.max(16, Math.round(h / 24)), txt = stamp(d);
   snapCtx.font = `bold ${fs}px Consolas, monospace`;
   const tw = snapCtx.measureText(txt).width;
@@ -367,13 +470,13 @@ function startClip(d) {
     const r = recorder; r._t = setTimeout(() => r.state === 'recording' && r.stop(), left);
     return;
   }
-  const hasAudio = stream.getAudioTracks().length > 0;
+  const hasAudio = procStream.getAudioTracks().length > 0;
   const mime = (hasAudio
     ? ['video/mp4;codecs=avc1.42E01F,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4;codecs=avc1,opus', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
     : ['video/mp4;codecs=avc1.42E01F', 'video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']).find(m => MediaRecorder.isTypeSupported(m)) || '';
   const chunks = [];
   let r;
-  try { r = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 2500000, audioBitsPerSecond: 96000 } : undefined); }
+  try { r = new MediaRecorder(procStream, mime ? { mimeType: mime, videoBitsPerSecond: 2500000, audioBitsPerSecond: 96000 } : undefined); }
   catch (e) { log('無法錄影：' + e.message); return; }
   recorder = r; r._start = Date.now();
   r.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
@@ -505,7 +608,7 @@ function setupViewer(p, conn, jpeg) {
   viewers.set(conn.peer, v);
   if (old && old.call) { try { old.call.close(); } catch (e) {} }
   if (jpeg) jpegLoop();
-  else { v.call = p.call(conn.peer, stream); if (v.call) v.call.on('close', () => { if (viewers.get(conn.peer) === v) dropViewer(conn.peer, conn); }); }
+  else { v.call = p.call(conn.peer, procStream); if (v.call) v.call.on('close', () => { if (viewers.get(conn.peer) === v) dropViewer(conn.peer, conn); }); }
   updateViewers(); log(`有手機連線進來（${jpeg ? '相容模式' : '視訊模式'}，共 ${viewers.size} 支）`);
 }
 const jpegCanvas = document.createElement('canvas'); let jpegTimer = null, jpegBusy = false;
@@ -520,7 +623,7 @@ function jpegLoop() {
     try {
       const w = Math.min(640, video.videoWidth), h = Math.round(video.videoHeight * w / video.videoWidth);
       jpegCanvas.width = w; jpegCanvas.height = h;
-      jpegCanvas.getContext('2d').drawImage(video, 0, 0, w, h);
+      jpegCanvas.getContext('2d').drawImage(outCanvas, 0, 0, w, h);
       const blob = await new Promise(r => jpegCanvas.toBlob(r, 'image/jpeg', 0.6));
       if (blob) { const buf = await blob.arrayBuffer(); ready.forEach(v => { try { v.conn.send(buf); } catch (e) {} }); }
     } finally { jpegBusy = false; }
@@ -563,7 +666,7 @@ function initCamera() {
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && running) requestWake(); });
   window.addEventListener('beforeunload', e => { if (running || items.some(i => !i.saved)) { e.preventDefault(); e.returnValue = ''; } });
   if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) listCams();
-  loadSettings(); renderGallery(); renderLink(); restoreDir();
+  loadSettings(); renderGallery(); renderLink(); restoreDir(); initView();
   const p = envProblem(); if (p) showMsg('⚠ ' + p, true);
 }
 
