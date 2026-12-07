@@ -404,7 +404,7 @@ async function ensureDir() {
       if (p === 'granted') { dirHandle = savedDir; $('dirName').textContent = '✔ 自動存到資料夾：' + dirHandle.name; log('存檔資料夾：' + dirHandle.name); return; }
     } catch (e) {}
   }
-  if (!$('autoDl').checked && window.showDirectoryPicker) await pickDir();
+  if (window.showDirectoryPicker) await pickDir();
   if (!dirHandle && !$('autoDl').checked) { log('⚠ 沒有選存檔資料夾，照片和影片只會留在畫面上，關掉網頁就沒了'); $('dirName').textContent = '⚠ 沒有選存檔資料夾：照片和影片只會留在下方畫面，關掉網頁就沒了。'; }
 }
 async function pickDir() {
